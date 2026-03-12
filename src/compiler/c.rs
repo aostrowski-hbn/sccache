@@ -166,6 +166,8 @@ pub enum CCompilerKind {
     Nvhpc,
     /// Tasking VX
     TaskingVX,
+    /// Intel ICX/ICPX/DPCPP compiler
+    Icx,
 }
 
 /// An interface to a specific C compiler.

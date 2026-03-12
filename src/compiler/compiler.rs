@@ -21,6 +21,7 @@ use crate::compiler::clang::Clang;
 use crate::compiler::cudafe::CudaFE;
 use crate::compiler::diab::Diab;
 use crate::compiler::gcc::Gcc;
+use crate::compiler::icx::Icx;
 use crate::compiler::msvc;
 use crate::compiler::msvc::Msvc;
 use crate::compiler::nvcc::Nvcc;
@@ -419,6 +420,7 @@ impl CompilerKind {
             CompilerKind::C(CCompilerKind::Ptxas) => textual_lang + " [ptxas]",
             CompilerKind::C(CCompilerKind::Nvhpc) => textual_lang + " [nvhpc]",
             CompilerKind::C(CCompilerKind::TaskingVX) => textual_lang + " [taskingvx]",
+            CompilerKind::C(CCompilerKind::Icx) => textual_lang + " [icx]",
             CompilerKind::Rust => textual_lang,
         }
     }
@@ -1393,6 +1395,11 @@ fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
                 | "clang++"
                 | "clang-cl"
                 | "cl"
+                | "icx"
+                | "icpx"
+                | "icx-cc"
+                | "dpcpp"
+                | "dpcpp-cl"
                 | "nvc"
                 | "nvc++"
                 | "nvcc"
@@ -1676,6 +1683,10 @@ compiler_id=msvc-clang
 #elif defined(__NVCOMPILER)
 compiler_id=nvhpc
 compiler_version=__NVCOMPILER_MAJOR__.__NVCOMPILER_MINOR__.__NVCOMPILER_PATCHLEVEL__
+#elif defined(__INTEL_LLVM_COMPILER) && defined(__cplusplus)
+compiler_id=icx++
+#elif defined(__INTEL_LLVM_COMPILER)
+compiler_id=icx
 #elif defined(__clang__) && defined(__cplusplus) && defined(__apple_build_version__)
 compiler_id=apple-clang++
 #elif defined(__clang__) && defined(__cplusplus)
@@ -1752,6 +1763,25 @@ compiler_version=__VERSION__
             .filter(|&line| line != "__VERSION__")
             .map(str::to_owned);
         match kind {
+            "icx" | "icx++" => {
+                debug!("Found {}", kind);
+                // Detect if invoked as dpcpp by checking executable name
+                let exe_stem = executable
+                    .file_stem()
+                    .map(|s: &std::ffi::OsStr| s.to_string_lossy().to_lowercase());
+                let is_dpcpp = matches!(exe_stem.as_deref(), Some("dpcpp" | "dpcpp-cl"));
+                return CCompiler::new(
+                    Icx {
+                        icpx: kind.ends_with("++") || is_dpcpp,
+                        is_dpcpp,
+                        version: version.clone(),
+                    },
+                    executable,
+                    &pool,
+                )
+                .await
+                .map(|c| Box::new(c) as Box<dyn Compiler<T>>);
+            }
             "clang" | "clang++" | "apple-clang" | "apple-clang++" => {
                 debug!("Found {}", kind);
                 return CCompiler::new(
