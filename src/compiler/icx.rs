@@ -133,6 +133,21 @@ impl CCompilerImpl for Icx {
         .await
     }
 
+    /// Return ICX/ICPX .cfg files that live next to the compiler binary.
+    /// These config files can contain default flags that affect compilation.
+    fn extra_compiler_config_files(&self, executable: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        if let Some(bin_dir) = executable.parent() {
+            for cfg_name in &["icpx.cfg", "icx.cfg"] {
+                let cfg_path = bin_dir.join(cfg_name);
+                if cfg_path.exists() {
+                    files.push(cfg_path);
+                }
+            }
+        }
+        files
+    }
+
     fn generate_compile_commands<T>(
         &self,
         path_transformer: &mut dist::PathTransformer,
@@ -547,6 +562,38 @@ mod test {
             "common_args should contain -fno-sycl-rdc, got: {:?}",
             a.common_args
         );
+    }
+
+    #[test]
+    fn test_extra_compiler_config_files() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let icx = Icx {
+            icpx: true,
+            is_dpcpp: false,
+            version: None,
+        };
+
+        // Create a temp dir with .cfg files
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path();
+        let icpx_cfg = bin_dir.join("icpx.cfg");
+        let icx_cfg = bin_dir.join("icx.cfg");
+        fs::write(&icpx_cfg, "-O2\n").unwrap();
+        fs::write(&icx_cfg, "").unwrap();
+
+        let executable = bin_dir.join("icpx");
+        let files = icx.extra_compiler_config_files(&executable);
+        assert_eq!(files.len(), 2);
+        assert!(files.contains(&icpx_cfg));
+        assert!(files.contains(&icx_cfg));
+
+        // No .cfg files → empty
+        let tmp2 = TempDir::new().unwrap();
+        let executable2 = tmp2.path().join("icpx");
+        let files2 = icx.extra_compiler_config_files(&executable2);
+        assert!(files2.is_empty());
     }
 
     #[test]

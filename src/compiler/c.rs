@@ -201,6 +201,13 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     ) -> Result<process::Output>
     where
         T: CommandCreatorSync;
+    /// Return additional compiler configuration files that should be included
+    /// in the cache key hash. These are files like `.cfg` files that the
+    /// compiler reads implicitly and that can affect compilation output.
+    fn extra_compiler_config_files(&self, _executable: &Path) -> Vec<PathBuf> {
+        vec![]
+    }
+
     /// Generate a command that can be used to invoke the C compiler to perform
     /// the compilation.
     fn generate_compile_commands<T>(
@@ -379,6 +386,10 @@ where
         cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
         let start_of_compilation = std::time::SystemTime::now();
+
+        // Add implicit compiler config files (e.g., ICX .cfg files)
+        let extra_config = self.compiler.extra_compiler_config_files(&self.executable);
+        self.parsed_args.extra_hash_files.extend(extra_config);
 
         let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
         // Create an argument vector containing both preprocessor and arch args, to
