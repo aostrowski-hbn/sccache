@@ -1450,6 +1450,58 @@ impl pkg::ToolchainPackager for CToolchainPackager {
                 add_named_prog(&mut package_builder, "acclnk")?;
             }
 
+            CCompilerKind::Icx => {
+                // ICX is Clang-based: add internal Clang headers
+                if let Some(limits_h) = named_file("file", "include/limits.h") {
+                    info!("limits_h = {}", limits_h.display());
+                    package_builder.add_dir_contents(limits_h.parent().unwrap())?;
+                }
+
+                // SYCL internal tools used by the -fsycl pipeline
+                for prog in &[
+                    "clang-offload-bundler",
+                    "clang-offload-wrapper",
+                    "clang-linker-wrapper",
+                    "llvm-link",
+                    "llvm-spirv",
+                    "sycl-post-link",
+                ] {
+                    add_named_prog(&mut package_builder, prog)?;
+                }
+
+                // Add ICX installation-relative directories:
+                // SYCL headers, device bitcode libs, and .cfg files
+                if let Some(install_root) = self.executable.parent().and_then(|p| p.parent()) {
+                    let sycl_include = install_root.join("include").join("sycl");
+                    if sycl_include.is_dir() {
+                        package_builder.add_dir_contents(&sycl_include)?;
+                    }
+
+                    // Device bitcode libraries (libsycl-*.bc)
+                    let lib_dir = install_root.join("lib");
+                    if lib_dir.is_dir() {
+                        for entry in std::fs::read_dir(&lib_dir)? {
+                            let entry = entry?;
+                            let name = entry.file_name();
+                            if let Some(name_str) = name.to_str() {
+                                if name_str.starts_with("libsycl-") && name_str.ends_with(".bc") {
+                                    package_builder.add_file(entry.path())?;
+                                }
+                            }
+                        }
+                    }
+
+                    // Compiler .cfg files
+                    let bin_dir = install_root.join("bin");
+                    for cfg_name in &["icpx.cfg", "icx.cfg"] {
+                        let cfg_path = bin_dir.join(cfg_name);
+                        if cfg_path.is_file() {
+                            package_builder.add_file(cfg_path)?;
+                        }
+                    }
+                }
+            }
+
             _ => unreachable!(),
         }
 
