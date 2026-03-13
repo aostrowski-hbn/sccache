@@ -31,7 +31,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Duration;
 use strip_ansi_escapes::Writer;
@@ -583,14 +583,180 @@ where
     }))
 }
 
+/// Source file extensions recognized for SYCL compile+link splitting.
+const SYCL_SOURCE_EXTENSIONS: &[&str] = &[
+    "c", "C", "cc", "cp", "cpp", "CPP", "cxx", "c++", "m", "mm", "M", "cu", "hip",
+];
+
+/// Result of splitting a SYCL compile+link command into separate cached-compile
+/// and uncached-link steps.
+struct SyclCompileLinkSplit {
+    /// Compile-only arguments (with `-c` added, `-o` changed to temp `.o`).
+    compile_cmdline: Vec<OsString>,
+    /// Link arguments (original command but source file replaced by temp `.o`).
+    link_cmdline: Vec<OsString>,
+    /// Path to the temporary object file produced by the compile step.
+    temp_object: PathBuf,
+}
+
+/// Check whether `arg` looks like a source file (by extension).
+fn is_source_file(arg: &OsStr) -> bool {
+    let path = Path::new(arg);
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| SYCL_SOURCE_EXTENSIONS.contains(&ext))
+}
+
+/// Detect a SYCL compile+link invocation (no `-c`) that can be split into a
+/// cached compile step followed by an uncached link step.
+///
+/// Returns `None` if the command doesn't match the pattern or cannot be split.
+fn maybe_split_sycl_compile_link(
+    exe: &Path,
+    cmdline: &[OsString],
+    cwd: &Path,
+) -> Option<SyclCompileLinkSplit> {
+    // 1. Compiler must be icpx, icx, or dpcpp.
+    let exe_name = exe.file_stem()?.to_string_lossy().to_lowercase();
+    if !matches!(exe_name.as_str(), "icpx" | "icx" | "dpcpp" | "dpcpp-cl") {
+        return None;
+    }
+
+    // 2. Must have -fsycl (or be dpcpp which implies it).
+    let has_fsycl =
+        cmdline.iter().any(|a| a == "-fsycl") || exe_name.starts_with("dpcpp");
+    if !has_fsycl {
+        return None;
+    }
+
+    // 3. Must NOT already have -c (already a compile-only command).
+    if cmdline.iter().any(|a| a == "-c") {
+        return None;
+    }
+
+    // 4. Must NOT have -fsycl-link (a device-link-only step, not splittable).
+    if cmdline.iter().any(|a| a == "-fsycl-link") {
+        return None;
+    }
+
+    // 5. Find exactly one source file among the arguments.
+    //    Also locate the -o flag position if present.
+    let mut source_idx = None;
+    let mut output_path: Option<OsString> = None;
+    let mut output_flag_idx = None;
+    let mut skip_next = false;
+
+    for (i, arg) in cmdline.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let s = arg.to_string_lossy();
+        // Flags that consume the next argument.
+        if matches!(
+            s.as_ref(),
+            "-o" | "-Xs"
+                | "-MF"
+                | "-MQ"
+                | "-MT"
+                | "-Xclang"
+                | "-include"
+                | "-isystem"
+                | "-I"
+                | "-D"
+                | "-L"
+                | "-l"
+                | "-x"
+                | "-target"
+                | "--target"
+                | "-fsycl-default-sub-group-size"
+                | "-gcc-toolchain"
+        ) {
+            if s == "-o" {
+                output_flag_idx = Some(i);
+                output_path = cmdline.get(i + 1).cloned();
+            }
+            skip_next = true;
+            continue;
+        }
+        // Skip flags (start with -).
+        if s.starts_with('-') {
+            continue;
+        }
+        // Non-flag argument: could be a source file or an object/library.
+        if is_source_file(arg) {
+            if source_idx.is_some() {
+                // Multiple source files — don't try to split.
+                return None;
+            }
+            source_idx = Some(i);
+        }
+    }
+
+    let source_idx = source_idx?;
+    let output = output_path?;
+    let output_flag_idx = output_flag_idx?;
+
+    // Build a deterministic temp object path in the working directory so
+    // relative debug-info paths stay sane.
+    let source_path = Path::new(&cmdline[source_idx]);
+    let obj_name = source_path.file_stem()?;
+    let temp_object = cwd.join(
+        PathBuf::from(format!(
+            ".sccache-{}-{}.o",
+            obj_name.to_string_lossy(),
+            std::process::id(),
+        )),
+    );
+
+    // --- Build compile command: original args + `-c` + `-o temp.o` ---
+    let mut compile_cmdline = Vec::with_capacity(cmdline.len() + 2);
+    compile_cmdline.push(OsString::from("-c"));
+    for (i, arg) in cmdline.iter().enumerate() {
+        if i == output_flag_idx + 1 {
+            // Replace the output path with our temp .o
+            compile_cmdline.push(temp_object.as_os_str().to_owned());
+        } else {
+            compile_cmdline.push(arg.clone());
+        }
+    }
+
+    // --- Build link command: original args but source file → temp .o ---
+    let mut link_cmdline = Vec::with_capacity(cmdline.len());
+    for (i, arg) in cmdline.iter().enumerate() {
+        if i == source_idx {
+            link_cmdline.push(temp_object.as_os_str().to_owned());
+        } else {
+            link_cmdline.push(arg.clone());
+        }
+    }
+
+    debug!(
+        "SYCL compile+link split: compile {} → {}, then link → {}",
+        source_path.display(),
+        temp_object.display(),
+        output.to_string_lossy()
+    );
+
+    Some(SyclCompileLinkSplit {
+        compile_cmdline,
+        link_cmdline,
+        temp_object,
+    })
+}
+
 /// Send a `Compile` request to the sccache server `conn`, and handle the response.
 ///
 /// The first entry in `cmdline` will be looked up in `path` if it is not
 /// an absolute path.
 /// See `request_compile` and `handle_compile_response`.
+///
+/// For SYCL compile+link commands (e.g. `icpx -fsycl -o exe file.cpp` without
+/// `-c`), the command is automatically split into a cached compile step followed
+/// by an uncached link step so that the expensive device compilation is cached.
 #[allow(clippy::too_many_arguments)]
 pub fn do_compile<T>(
-    creator: T,
+    mut creator: T,
     runtime: &mut Runtime,
     mut conn: ServerConnection,
     exe: &Path,
@@ -606,6 +772,62 @@ where
 {
     trace!("do_compile");
     let exe_path = which_in(exe, path, cwd)?;
+
+    // Try to split SYCL compile+link into cached compile + uncached link.
+    if let Some(split) = maybe_split_sycl_compile_link(&exe_path, &cmdline, cwd) {
+        // Step 1: Run the compile step through the server (cached).
+        let compile_res = request_compile(
+            &mut conn,
+            &exe_path,
+            &split.compile_cmdline,
+            cwd,
+            env_vars.clone(),
+        )?;
+        let exit_code = handle_compile_response(
+            creator.clone(),
+            runtime,
+            &mut conn,
+            compile_res,
+            &exe_path,
+            split.compile_cmdline,
+            cwd,
+            stdout,
+            stderr,
+        )?;
+        if exit_code != 0 {
+            let _ = std::fs::remove_file(&split.temp_object);
+            return Ok(exit_code);
+        }
+
+        // Step 2: Run the link step directly (not cached).
+        debug!("SYCL split: running link step");
+        let mut cmd = creator.new_command_sync(&exe_path);
+        cmd.args(&split.link_cmdline).current_dir(cwd);
+        for (k, v) in &env_vars {
+            cmd.env(k, v);
+        }
+        if log_enabled!(Trace) {
+            trace!("SYCL link command: {:?}", cmd);
+        }
+        let link_result = runtime.block_on(async {
+            let child = cmd.spawn().await?;
+            child.wait_with_output().await.context("SYCL link step failed")
+        });
+
+        // Clean up the temp object regardless of link result.
+        let _ = std::fs::remove_file(&split.temp_object);
+
+        let link_output = link_result?;
+        stdout.write_all(&link_output.stdout)?;
+        stderr.write_all(&link_output.stderr)?;
+        return Ok(link_output.status.code().unwrap_or_else(|| {
+            if let Some(sig) = status_signal(link_output.status) {
+                eprintln!("sccache: SYCL link terminated by signal {}", sig);
+            }
+            2
+        }));
+    }
+
     let res = request_compile(&mut conn, &exe_path, &cmdline, cwd, env_vars)?;
     handle_compile_response(
         creator, runtime, &mut conn, res, &exe_path, cmdline, cwd, stdout, stderr,
@@ -825,4 +1047,168 @@ pub fn run_command(cmd: Command) -> Result<i32> {
     }
 
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    fn split(exe: &str, args: &[&str]) -> Option<SyclCompileLinkSplit> {
+        let cmdline: Vec<OsString> = args.iter().map(OsString::from).collect();
+        maybe_split_sycl_compile_link(Path::new(exe), &cmdline, Path::new("/work"))
+    }
+
+    #[test]
+    fn test_sycl_compile_link_basic_split() {
+        let s = split(
+            "/opt/intel/bin/icpx",
+            &["-fsycl", "-O2", "-o", "out", "file.cpp"],
+        )
+        .expect("should split");
+
+        // Compile command must have -c and temp .o output.
+        assert!(s.compile_cmdline.iter().any(|a| a == "-c"));
+        assert!(s.compile_cmdline.iter().any(|a| a == "file.cpp"));
+        let compile_out_idx = s
+            .compile_cmdline
+            .iter()
+            .position(|a| a == "-o")
+            .unwrap();
+        let compile_out = &s.compile_cmdline[compile_out_idx + 1];
+        assert!(
+            compile_out.to_string_lossy().ends_with(".o"),
+            "compile output should be .o, got {:?}",
+            compile_out
+        );
+        assert_ne!(compile_out, "out");
+
+        // Link command must NOT have -c, must have original -o.
+        assert!(!s.link_cmdline.iter().any(|a| a == "-c"));
+        assert!(s.link_cmdline.iter().any(|a| a == "-o"));
+        let link_out_idx = s.link_cmdline.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(s.link_cmdline[link_out_idx + 1], "out");
+        // Source file replaced by temp .o in link command.
+        assert!(!s.link_cmdline.iter().any(|a| a == "file.cpp"));
+        assert!(s
+            .link_cmdline
+            .iter()
+            .any(|a| a.to_string_lossy().ends_with(".o")));
+    }
+
+    #[test]
+    fn test_sycl_split_with_targets_and_xs() {
+        let s = split(
+            "/opt/intel/bin/icpx",
+            &[
+                "-fsycl",
+                "-fsycl-targets=spir64_gen",
+                "-Xs",
+                "-device pvc",
+                "-g",
+                "-O2",
+                "-o",
+                "matmul",
+                "/tmp/matmul.cpp",
+            ],
+        )
+        .expect("should split");
+
+        // Compile command preserves SYCL flags.
+        assert!(s.compile_cmdline.iter().any(|a| a == "-fsycl"));
+        assert!(s
+            .compile_cmdline
+            .iter()
+            .any(|a| a == "-fsycl-targets=spir64_gen"));
+        assert!(s.compile_cmdline.iter().any(|a| a == "-Xs"));
+        assert!(s.compile_cmdline.iter().any(|a| a == "-device pvc"));
+        assert!(s.compile_cmdline.iter().any(|a| a == "-c"));
+
+        // Link command also preserves SYCL flags (needed for device linking).
+        assert!(s.link_cmdline.iter().any(|a| a == "-fsycl"));
+        assert!(s
+            .link_cmdline
+            .iter()
+            .any(|a| a == "-fsycl-targets=spir64_gen"));
+    }
+
+    #[test]
+    fn test_no_split_with_c_flag() {
+        // Already has -c — no split needed.
+        assert!(split(
+            "/opt/intel/bin/icpx",
+            &["-fsycl", "-c", "-O2", "-o", "file.o", "file.cpp"],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_no_split_without_fsycl() {
+        // No -fsycl — regular compile+link, don't touch it.
+        assert!(split(
+            "/opt/intel/bin/icpx",
+            &["-O2", "-o", "out", "file.cpp"],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_no_split_non_intel_compiler() {
+        assert!(split(
+            "/usr/bin/g++",
+            &["-fsycl", "-O2", "-o", "out", "file.cpp"],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_no_split_fsycl_link() {
+        assert!(split(
+            "/opt/intel/bin/icpx",
+            &["-fsycl", "-fsycl-link", "-o", "out", "file.o"],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_no_split_multiple_sources() {
+        assert!(split(
+            "/opt/intel/bin/icpx",
+            &["-fsycl", "-O2", "-o", "out", "a.cpp", "b.cpp"],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_no_split_no_output() {
+        assert!(split(
+            "/opt/intel/bin/icpx",
+            &["-fsycl", "-O2", "file.cpp"],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_dpcpp_implicit_fsycl_split() {
+        // dpcpp implies -fsycl even without the flag.
+        let s = split(
+            "/opt/intel/bin/dpcpp",
+            &["-O2", "-o", "out", "file.cpp"],
+        )
+        .expect("dpcpp should trigger split");
+        assert!(s.compile_cmdline.iter().any(|a| a == "-c"));
+    }
+
+    #[test]
+    fn test_split_temp_object_path() {
+        let s = split(
+            "/opt/intel/bin/icpx",
+            &["-fsycl", "-o", "out", "/path/to/myfile.cpp"],
+        )
+        .expect("should split");
+        let temp_str = s.temp_object.to_string_lossy();
+        assert!(temp_str.contains("myfile"), "temp path should contain source stem");
+        assert!(temp_str.ends_with(".o"), "temp path should end with .o");
+    }
 }
