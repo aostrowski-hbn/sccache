@@ -27,11 +27,13 @@ use crate::{counted_array, dist};
 use async_trait::async_trait;
 use fs::File;
 use fs_err as fs;
+use regex::bytes::Regex;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::LazyLock;
 
 use crate::errors::*;
 
@@ -118,7 +120,14 @@ impl CCompilerImpl for Icx {
             flags
         };
 
-        gcc::preprocess(
+        // -P is skipped in distributed or profile-generate mode, so #line
+        // directives are preserved.  ICX SYCL may emit references to
+        // /tmp/icx-<random>/ temp files whose paths change every run.
+        // Normalize them so the hash stays deterministic.
+        let needs_temp_path_normalization =
+            may_dist || parsed_args.profile_generate || preprocessor_cache_mode;
+
+        let mut output = gcc::preprocess(
             creator,
             executable,
             parsed_args,
@@ -130,7 +139,13 @@ impl CCompilerImpl for Icx {
             ignorable_whitespace_flags,
             language_to_icx_arg,
         )
-        .await
+        .await?;
+
+        if needs_temp_path_normalization && output.status.success() {
+            output.stdout = normalize_icx_temp_paths(&output.stdout);
+        }
+
+        Ok(output)
     }
 
     /// Return ICX/ICPX .cfg files that live next to the compiler binary.
@@ -184,6 +199,25 @@ impl CCompilerImpl for Icx {
 /// ICX uses the same language argument names as Clang.
 pub fn language_to_icx_arg(lang: Language) -> Option<&'static str> {
     lang.to_clang_arg()
+}
+
+/// Regex matching `/tmp/icx-<random>/filename-<hex>.ext` paths in preprocessor output.
+/// ICX SYCL creates temporary wrapper files under /tmp/icx-<random>/ with random
+/// names that change every invocation. These appear in #line directives and would
+/// make the hash non-deterministic when -P is not used (distributed mode).
+static ICX_TMP_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"/tmp/icx-[0-9a-f]+/([^"'\s]+?)(?:-[0-9a-f]+)(\.\w+)"#)
+        .expect("invalid ICX temp path regex")
+});
+
+/// Normalize ICX temporary paths in preprocessor output.
+///
+/// Replaces `/tmp/icx-<random>/Filename-<hex>.ext` with `<icx-tmp>/Filename.ext`
+/// so that the preprocessor output hash is deterministic across invocations.
+fn normalize_icx_temp_paths(output: &[u8]) -> Vec<u8> {
+    ICX_TMP_PATH_RE
+        .replace_all(output, b"<icx-tmp>/$1$2" as &[u8])
+        .into_owned()
 }
 
 // ICX-specific argument definitions.
@@ -363,10 +397,7 @@ mod test {
     fn test_parse_arguments_multiple_inputs() {
         // Multiple inputs should not parse.
         assert_eq!(
-            CompilerArguments::CannotCache(
-                "multiple input files",
-                Some("[\"bar.c\"]".to_string())
-            ),
+            CompilerArguments::CannotCache("multiple input files", Some("[\"bar.c\"]".to_string())),
             parse_arguments_(vec![
                 "-c".to_string(),
                 "foo.c".to_string(),
@@ -454,14 +485,7 @@ mod test {
 
     #[test]
     fn test_fsycl_host_only_in_common_args() {
-        let a = parses_icpx!(
-            "-c",
-            "foo.cpp",
-            "-o",
-            "foo.o",
-            "-fsycl",
-            "-fsycl-host-only"
-        );
+        let a = parses_icpx!("-c", "foo.cpp", "-o", "foo.o", "-fsycl", "-fsycl-host-only");
         assert!(
             a.common_args.iter().any(|a| a == "-fsycl-host-only"),
             "common_args should contain -fsycl-host-only, got: {:?}",
@@ -549,14 +573,7 @@ mod test {
 
     #[test]
     fn test_fno_sycl_rdc_in_common_args() {
-        let a = parses_icpx!(
-            "-c",
-            "foo.cpp",
-            "-o",
-            "foo.o",
-            "-fsycl",
-            "-fno-sycl-rdc"
-        );
+        let a = parses_icpx!("-c", "foo.cpp", "-o", "foo.o", "-fsycl", "-fno-sycl-rdc");
         assert!(
             a.common_args.iter().any(|a| a == "-fno-sycl-rdc"),
             "common_args should contain -fno-sycl-rdc, got: {:?}",
@@ -594,6 +611,51 @@ mod test {
         let executable2 = tmp2.path().join("icpx");
         let files2 = icx.extra_compiler_config_files(&executable2);
         assert!(files2.is_empty());
+    }
+
+    #[test]
+    fn test_normalize_icx_temp_paths() {
+        // Typical #line directive with ICX temp path
+        let input = b"# 1 \"/tmp/icx-a1b2c3d4/FakeQuantize-header-74ef1c.h\" 1\nint x;\n";
+        let output = normalize_icx_temp_paths(input);
+        assert_eq!(
+            String::from_utf8_lossy(&output),
+            "# 1 \"<icx-tmp>/FakeQuantize-header.h\" 1\nint x;\n"
+        );
+    }
+
+    #[test]
+    fn test_normalize_icx_temp_paths_multiple() {
+        let input = b"# 1 \"/tmp/icx-aabb/Wrap-abcd12.hpp\" 1\n# 2 \"/tmp/icx-aabb/Other-ff0011.h\" 3\n";
+        let output = normalize_icx_temp_paths(input);
+        let result = String::from_utf8_lossy(&output);
+        assert!(
+            result.contains("<icx-tmp>/Wrap.hpp"),
+            "got: {}",
+            result
+        );
+        assert!(
+            result.contains("<icx-tmp>/Other.h"),
+            "got: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_normalize_icx_temp_paths_no_match() {
+        // Normal paths should be untouched
+        let input = b"# 1 \"/usr/include/stdio.h\" 1\nint x;\n";
+        let output = normalize_icx_temp_paths(input);
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn test_normalize_icx_temp_paths_different_random_same_result() {
+        let input1 = b"# 1 \"/tmp/icx-111111/Kernel-aaaaaa.h\" 1\n";
+        let input2 = b"# 1 \"/tmp/icx-222222/Kernel-bbbbbb.h\" 1\n";
+        let out1 = normalize_icx_temp_paths(input1);
+        let out2 = normalize_icx_temp_paths(input2);
+        assert_eq!(out1, out2, "Different random suffixes should normalize to same output");
     }
 
     #[test]
