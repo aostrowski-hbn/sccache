@@ -4,6 +4,35 @@ Intel ICX/ICPX/DPCPP/SYCL Quickstart
 This guide covers setting up sccache for caching and distributed compilation with
 Intel's ICX, ICPX, and DPCPP compilers, including SYCL kernel compilation.
 
+Architecture Overview
+---------------------
+
+sccache has two modes: **local caching** and **distributed compilation**.
+
+**Local caching** uses two processes on one machine:
+
+- **`sccache`** (client) — wraps your compiler invocation, talks to the local server
+- **`sccache` server** (daemon) — started automatically or via `sccache --start-server`,
+  manages the local cache, hashes inputs, and runs compilations
+
+**Distributed compilation** adds two more processes:
+
+- **scheduler** (`sccache-dist scheduler`) — central dispatcher that receives compilation
+  requests from clients and assigns them to available build servers
+- **build server** (`sccache-dist server`) — runs on each build machine, receives
+  preprocessed source + toolchain from the client via the scheduler, compiles inside
+  a bubblewrap sandbox, and returns the result
+
+The typical flow is:
+
+```
+Client (sccache) ──► Scheduler ──► Build Server (sccache-dist server)
+                          │              │
+                          │         [bwrap sandbox]
+                          │              │
+                          ◄──────────────┘  (compiled object)
+```
+
 Prerequisites
 -------------
 
@@ -25,7 +54,7 @@ cargo build --release --features="dist-client dist-server"
 
 This produces:
 - `target/release/sccache` — the client/wrapper binary
-- `target/release/sccache-dist` — the scheduler/server binary (with `dist-server`)
+- `target/release/sccache-dist` — the scheduler/build-server binary (with `dist-server`)
 
 Local Caching Setup
 -------------------
@@ -50,6 +79,10 @@ sccache icpx -fsycl -c -O2 file.cpp
 
 # SYCL with specific device targets
 sccache icpx -fsycl -fsycl-targets=spir64_gen -Xs "-device pvc" -c -O2 file.cpp
+
+# SYCL compile+link in one step (also cached — sccache automatically splits
+# into a cached compile step followed by an uncached link step)
+sccache icpx -fsycl -fsycl-targets=spir64_gen -Xs "-device pvc" -O2 -o my_app file.cpp
 
 # dpcpp (deprecated alias for icpx -fsycl)
 sccache dpcpp -c -O2 file.cpp
@@ -104,9 +137,12 @@ endif()
 the outer compiler invocation and caches the result, including fat objects produced
 by `-fsycl -c`.
 
-Linking (`-fsycl` without `-c`) is not cached — sccache only caches compilation steps.
-The `-fsycl-max-parallel-link-jobs=N` flag is a link-time setting and is correctly
-passed through to the linker.
+For compile+link targets (single-source executables without a separate `-c` step),
+sccache automatically splits the command into a cached compile step and an uncached
+link step. The expensive device compilation is still cached.
+
+Linking (`-fsycl` without `-c` and without a source file) is not cached — sccache
+only caches compilation steps.
 
 Essential Settings
 ------------------
@@ -131,6 +167,42 @@ remote build servers. For ICX/SYCL, the toolchain package includes:
 - Clang built-in headers
 - Compiler configuration files (`.cfg`)
 
+### Generate authentication tokens
+
+Distributed compilation uses token-based authentication. Three types of tokens
+are needed and they must be consistent across configs:
+
+1. **Client token** — a shared secret between the scheduler and all clients.
+   Clients present this token to prove they are authorized to submit jobs.
+
+2. **Scheduler secret key** — an HMAC-SHA256 key used by the scheduler to
+   sign and verify JWT tokens for build servers.
+
+3. **Build server token** — a JWT token generated *from* the scheduler's
+   secret key. Each build server gets its own token (bound to its address).
+
+Generate them with `sccache-dist auth`:
+
+```bash
+# 1. Generate the client token (shared between scheduler and clients)
+sccache-dist auth generate-shared-token
+# Example output: kAsn4ctwxgmPHqMYPvNO4grnTNz9FyN1_FUAiHKCBh4
+
+# 2. Generate the scheduler's secret key
+sccache-dist auth generate-jwt-hs256-key
+# Example output: S6KYkiSQEHg5aF3UnDvWXDEgScVmey4sxw_5-DQjs58
+
+# 3. Generate a build server token FROM the scheduler's secret key.
+#    Run this once per build server, using its public_addr as --server.
+sccache-dist auth generate-jwt-hs256-server-token \
+    --server 127.0.0.1:10501 \
+    --secret-key "S6KYkiSQEHg5aF3UnDvWXDEgScVmey4sxw_5-DQjs58"
+# Or read the key from the scheduler config directly:
+sccache-dist auth generate-jwt-hs256-server-token \
+    --server 127.0.0.1:10501 \
+    --config scheduler.conf
+```
+
 ### Configure the scheduler
 
 Create `scheduler.conf`:
@@ -140,11 +212,11 @@ public_addr = "127.0.0.1:10600"
 
 [client_auth]
 type = "token"
-token = "my_token"
+token = "<CLIENT_TOKEN from step 1>"
 
 [server_auth]
 type = "jwt_hs256"
-secret_key = "my_secret"
+secret_key = "<SECRET_KEY from step 2>"
 ```
 
 ### Configure build servers
@@ -152,21 +224,24 @@ secret_key = "my_secret"
 Create `server.conf` on each build server:
 
 ```toml
-# Must be unique per server
+# Must be unique per build server
 public_addr = "127.0.0.1:10501"
 scheduler_url = "http://127.0.0.1:10600"
+
+# Where received toolchains are cached on this build server
+cache_dir = "/tmp/sccache-dist-toolchains"
+
+# Maximum size for caching received toolchains — set large for ICX/SYCL
+toolchain_cache_size = 5368709120  # 5 GB
 
 [builder]
 type = "overlay"
 build_dir = "/tmp/sccache-build"
 bwrap_path = "/usr/bin/bwrap"
 
-# Size for caching received toolchains — set large for ICX/SYCL
-toolchain_cache_size = 5368709120  # 5 GB
-
 [scheduler_auth]
 type = "jwt_token"
-token = "my_server_token"
+token = "<SERVER_TOKEN from step 3>"
 ```
 
 **Important**: Set `toolchain_cache_size` to at least 5 GB. The ICX/SYCL toolchain
@@ -182,7 +257,7 @@ scheduler_url = "http://127.0.0.1:10600"
 
 [dist.auth]
 type = "token"
-token = "my_token"
+token = "<CLIENT_TOKEN from step 1 — must match scheduler's [client_auth] token>"
 ```
 
 ### Start services
@@ -191,10 +266,10 @@ token = "my_token"
 # Scheduler (Terminal 1)
 SCCACHE_NO_DAEMON=1 sccache-dist scheduler --config scheduler.conf
 
-# Build server (Terminal 2)
+# Build server (Terminal 2) — requires root for bubblewrap sandboxing
 sudo SCCACHE_NO_DAEMON=1 sccache-dist server --config server.conf
 
-# Client — use sccache normally
+# Client — use sccache normally (Terminal 3)
 sccache --start-server
 sccache icpx -fsycl -c -O2 file.cpp
 ```
@@ -202,7 +277,21 @@ sccache icpx -fsycl -c -O2 file.cpp
 Testing Distributed Compilation Locally
 ----------------------------------------
 
-To test on a single machine, run multiple build servers with different ports:
+To test on a single machine, run multiple build servers with different ports.
+Generate a separate server token for each:
+
+```bash
+# Generate tokens (do this once)
+CLIENT_TOKEN=$(sccache-dist auth generate-shared-token)
+SECRET_KEY=$(sccache-dist auth generate-jwt-hs256-key)
+SERVER1_TOKEN=$(sccache-dist auth generate-jwt-hs256-server-token \
+    --server 127.0.0.1:10501 --secret-key "$SECRET_KEY")
+SERVER2_TOKEN=$(sccache-dist auth generate-jwt-hs256-server-token \
+    --server 127.0.0.1:10502 --secret-key "$SECRET_KEY")
+# Write these into scheduler.conf, server1.conf, server2.conf, and client config.
+```
+
+Then start all processes:
 
 ```bash
 # Terminal 1: Scheduler
@@ -222,8 +311,9 @@ wait
 sccache --show-stats  # should show distributed compilations
 ```
 
-Each server needs a unique `public_addr` port in its config file. The scheduler
-automatically distributes work across all registered servers.
+Each build server needs a unique `public_addr` port and its own JWT token
+(generated from the same scheduler secret key). The scheduler automatically
+distributes work across all registered build servers.
 
 Troubleshooting
 ---------------
@@ -246,6 +336,10 @@ recognize ICX/ICPX/DPCPP as supported compilers.
 This is expected. `-fsycl-link` is a device-only link step, not a compilation.
 sccache only caches compilation (`-c`).
 
+Note: compile+link in one step (`icpx -fsycl -o exe file.cpp` without `-c`) *is*
+cached — sccache automatically splits it into a cached compile step and an uncached
+link step.
+
 ### Large cache usage
 
 SYCL fat objects are larger than standard objects. If cache fills up quickly:
@@ -258,3 +352,13 @@ SYCL fat objects are larger than standard objects. If cache fills up quickly:
 The ICX/SYCL toolchain is large. After the first upload, the toolchain is cached
 on each build server (controlled by `toolchain_cache_size`). Subsequent builds
 should be fast.
+
+### Cache write errors after rebuilding sccache
+
+If you rebuild the `sccache` binary but don't restart the server, the running
+server is still the old binary. Stop and restart the server after every rebuild:
+
+```bash
+sccache --stop-server
+sccache --start-server
+```

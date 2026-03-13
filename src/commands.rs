@@ -1269,4 +1269,74 @@ mod tests {
         assert!(temp_str.contains("myfile"), "temp path should contain source stem");
         assert!(temp_str.ends_with(".o"), "temp path should end with .o");
     }
+
+    #[test]
+    fn test_split_exact_user_command() {
+        // Reproduce the exact command from the bug report:
+        //   sccache icpx -fsycl -fsycl-targets=spir64_gen -Xs "-device pvc"
+        //                -g -O2 -o matmul_sycl /tmp/matmul_sycl.cpp
+        let s = split(
+            "/opt/intel/bin/icpx",
+            &[
+                "-fsycl",
+                "-fsycl-targets=spir64_gen",
+                "-Xs",
+                "-device pvc",
+                "-g",
+                "-O2",
+                "-o",
+                "matmul_sycl",
+                "/tmp/matmul_sycl.cpp",
+            ],
+        )
+        .expect("should split");
+
+        // Compile command:
+        //  - Must have -c
+        //  - Must have the source file
+        //  - -o must point to temp .o (not "matmul_sycl")
+        //  - Must NOT have -Xs or its argument (link-only flags)
+        //  - Must keep -fsycl, -fsycl-targets, -g, -O2
+        assert!(s.compile_cmdline.iter().any(|a| a == "-c"));
+        assert!(s.compile_cmdline.iter().any(|a| a == "/tmp/matmul_sycl.cpp"));
+        assert!(s.compile_cmdline.iter().any(|a| a == "-fsycl"));
+        assert!(s
+            .compile_cmdline
+            .iter()
+            .any(|a| a == "-fsycl-targets=spir64_gen"));
+        assert!(s.compile_cmdline.iter().any(|a| a == "-g"));
+        assert!(s.compile_cmdline.iter().any(|a| a == "-O2"));
+        assert!(!s.compile_cmdline.iter().any(|a| a == "-Xs"));
+        assert!(!s.compile_cmdline.iter().any(|a| a == "-device pvc"));
+        let compile_o_idx = s.compile_cmdline.iter().position(|a| a == "-o").unwrap();
+        let compile_output = &s.compile_cmdline[compile_o_idx + 1];
+        assert_ne!(
+            compile_output, "matmul_sycl",
+            "compile output must be temp .o, not final binary name"
+        );
+        assert_eq!(
+            compile_output.to_string_lossy(),
+            s.temp_object.to_string_lossy()
+        );
+
+        // Link command:
+        //  - Must NOT have -c
+        //  - Must have the temp .o instead of the source file
+        //  - -o must still point to "matmul_sycl"
+        //  - Must keep ALL flags including -Xs and its argument
+        assert!(!s.link_cmdline.iter().any(|a| a == "-c"));
+        assert!(!s
+            .link_cmdline
+            .iter()
+            .any(|a| a == "/tmp/matmul_sycl.cpp"));
+        assert!(s.link_cmdline.iter().any(|a| a == "-Xs"));
+        assert!(s.link_cmdline.iter().any(|a| a == "-device pvc"));
+        let link_o_idx = s.link_cmdline.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(s.link_cmdline[link_o_idx + 1], "matmul_sycl");
+        // The temp .o must appear where the source file was
+        assert!(s
+            .link_cmdline
+            .iter()
+            .any(|a| a.to_string_lossy() == s.temp_object.to_string_lossy()));
+    }
 }
