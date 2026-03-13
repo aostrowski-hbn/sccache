@@ -710,15 +710,35 @@ fn maybe_split_sycl_compile_link(
     );
 
     // --- Build compile command: original args + `-c` + `-o temp.o` ---
+    // Strip -Xs / -Xsycl-target-* flags: these are backend/linker flags that
+    // are unused during compile-only and would trigger
+    //   "argument unused during compilation" warnings.
     let mut compile_cmdline = Vec::with_capacity(cmdline.len() + 2);
     compile_cmdline.push(OsString::from("-c"));
+    let mut skip_next_for_compile = false;
     for (i, arg) in cmdline.iter().enumerate() {
+        if skip_next_for_compile {
+            skip_next_for_compile = false;
+            continue;
+        }
         if i == output_flag_idx + 1 {
             // Replace the output path with our temp .o
             compile_cmdline.push(temp_object.as_os_str().to_owned());
-        } else {
-            compile_cmdline.push(arg.clone());
+            continue;
         }
+        let s = arg.to_string_lossy();
+        // -Xs takes a separate argument; -Xsycl-target-* use =value form.
+        if s == "-Xs" {
+            skip_next_for_compile = true;
+            continue;
+        }
+        if s.starts_with("-Xsycl-target-backend")
+            || s.starts_with("-Xsycl-target-frontend")
+            || s.starts_with("-Xsycl-target-linker")
+        {
+            continue;
+        }
+        compile_cmdline.push(arg.clone());
     }
 
     // --- Build link command: original args but source file → temp .o ---
@@ -1115,22 +1135,60 @@ mod tests {
         )
         .expect("should split");
 
-        // Compile command preserves SYCL flags.
+        // Compile command preserves SYCL compile flags.
         assert!(s.compile_cmdline.iter().any(|a| a == "-fsycl"));
         assert!(s
             .compile_cmdline
             .iter()
             .any(|a| a == "-fsycl-targets=spir64_gen"));
-        assert!(s.compile_cmdline.iter().any(|a| a == "-Xs"));
-        assert!(s.compile_cmdline.iter().any(|a| a == "-device pvc"));
         assert!(s.compile_cmdline.iter().any(|a| a == "-c"));
 
-        // Link command also preserves SYCL flags (needed for device linking).
+        // -Xs and its argument should be stripped from compile (link-only flags).
+        assert!(
+            !s.compile_cmdline.iter().any(|a| a == "-Xs"),
+            "compile_cmdline should not contain -Xs"
+        );
+        assert!(
+            !s.compile_cmdline.iter().any(|a| a == "-device pvc"),
+            "compile_cmdline should not contain -device pvc"
+        );
+
+        // Link command preserves all SYCL flags including -Xs.
         assert!(s.link_cmdline.iter().any(|a| a == "-fsycl"));
         assert!(s
             .link_cmdline
             .iter()
             .any(|a| a == "-fsycl-targets=spir64_gen"));
+        assert!(s.link_cmdline.iter().any(|a| a == "-Xs"));
+        assert!(s.link_cmdline.iter().any(|a| a == "-device pvc"));
+    }
+
+    #[test]
+    fn test_sycl_split_strips_xsycl_target_flags() {
+        let s = split(
+            "/opt/intel/bin/icpx",
+            &[
+                "-fsycl",
+                "-Xsycl-target-backend=spir64_gen",
+                "-options -ze-opt-large-register-file",
+                "-o",
+                "out",
+                "file.cpp",
+            ],
+        )
+        .expect("should split");
+
+        // -Xsycl-target-backend should be stripped from compile.
+        assert!(!s
+            .compile_cmdline
+            .iter()
+            .any(|a| a.to_string_lossy().starts_with("-Xsycl-target-backend")));
+
+        // But kept in link.
+        assert!(s
+            .link_cmdline
+            .iter()
+            .any(|a| a.to_string_lossy().starts_with("-Xsycl-target-backend")));
     }
 
     #[test]
