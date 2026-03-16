@@ -26,12 +26,17 @@ sccache has two modes: **local caching** and **distributed compilation**.
 The typical flow is:
 
 ```
-Client (sccache) ──► Scheduler ──► Build Server (sccache-dist server)
-                          │              │
-                          │         [bwrap sandbox]
-                          │              │
-                          ◄──────────────┘  (compiled object)
+Client (sccache) ──► Scheduler (HTTP) ──► Build Server (HTTPS, bwrap sandbox)
+       │                                        │
+       │   preprocessed source + toolchain      │
+       └───────────────────────────────────────►│
+                                                │
+       ◄────────────────────────────────────────┘  (compiled object)
 ```
+
+The scheduler itself listens on **HTTP** (not HTTPS). Build servers generate
+self-signed TLS certificates and communicate with clients over HTTPS. The
+scheduler distributes these certificates to clients as part of job allocation.
 
 Prerequisites
 -------------
@@ -161,10 +166,13 @@ Distributed Compilation
 Distributed compilation sends the preprocessed source and compiler toolchain to
 remote build servers. For ICX/SYCL, the toolchain package includes:
 
-- Compiler binaries (`icpx`, `icx`)
-- SYCL internal tools (`clang-offload-bundler`, `llvm-spirv`, `sycl-post-link`, etc.)
+- Internal compiler binaries (`clang++`, `clang`) — `icpx` is a driver that delegates
+  to these
+- SYCL internal tools (`clang-offload-bundler`, `llvm-spirv`, `sycl-post-link`,
+  `llvm-objcopy`, etc.)
+- Compiler driver binaries (`icpx`, `icx`)
 - SYCL headers and device bitcode libraries (`libsycl-*.bc`)
-- Clang built-in headers
+- Clang built-in headers (`lib/clang/N/include/`)
 - Compiler configuration files (`.cfg`)
 
 ### Generate authentication tokens
@@ -226,6 +234,7 @@ Create `server.conf` on each build server:
 ```toml
 # Must be unique per build server
 public_addr = "127.0.0.1:10501"
+# Scheduler uses HTTP (not HTTPS) — see architecture note above
 scheduler_url = "http://127.0.0.1:10600"
 
 # Where received toolchains are cached on this build server
@@ -271,6 +280,11 @@ sudo SCCACHE_NO_DAEMON=1 sccache-dist server --config server.conf
 
 # Client — use sccache normally (Terminal 3)
 sccache --start-server
+
+# Verify distributed compilation is connected
+sccache --dist-status
+# Should show: {"SchedulerStatus":["http://...","num_servers":1,...]}
+
 sccache icpx -fsycl -c -O2 file.cpp
 ```
 
@@ -350,8 +364,18 @@ SYCL fat objects are larger than standard objects. If cache fills up quickly:
 ### Distributed compilation: toolchain upload is slow
 
 The ICX/SYCL toolchain is large. After the first upload, the toolchain is cached
-on each build server (controlled by `toolchain_cache_size`). Subsequent builds
-should be fast.
+on each build server (controlled by `toolchain_cache_size`) and on the client
+side (`~/.cache/sccache-dist-client/`). Subsequent builds should be fast.
+
+### Distributed compilation: stale toolchain cache
+
+If you rebuild sccache with changes to the toolchain packager, the client-side
+cache at `~/.cache/sccache-dist-client/` may serve a stale toolchain. Clear it:
+
+```bash
+rm -rf ~/.cache/sccache-dist-client/
+sccache --stop-server && sccache --start-server
+```
 
 ### Cache write errors after rebuilding sccache
 
