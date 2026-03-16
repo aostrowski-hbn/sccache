@@ -1457,12 +1457,21 @@ impl pkg::ToolchainPackager for CToolchainPackager {
                     package_builder.add_dir_contents(limits_h.parent().unwrap())?;
                 }
 
+                // icpx is a driver that invokes bin/compiler/clang++ internally.
+                // Without this, the build server gets:
+                //   icpx: error #10408: The Intel LLVM Based compiler cannot be found
+                for prog in &["clang++", "clang"] {
+                    add_named_prog(&mut package_builder, prog)?;
+                }
+
                 // SYCL internal tools used by the -fsycl pipeline
                 for prog in &[
                     "clang-offload-bundler",
+                    "clang-offload-packager",
                     "clang-offload-wrapper",
                     "clang-linker-wrapper",
                     "llvm-link",
+                    "llvm-objcopy",
                     "llvm-spirv",
                     "sycl-post-link",
                 ] {
