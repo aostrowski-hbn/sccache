@@ -630,6 +630,12 @@ pub struct DistConfig {
     #[serde(deserialize_with = "deserialize_size_from_str")]
     pub toolchain_cache_size: u64,
     pub rewrite_includes_only: bool,
+    /// When true, package ocloc and related IGC tools into the distributed
+    /// toolchain so that `-fsycl-link` device-link operations can be executed
+    /// on build servers.  Disabled by default because ocloc + dependencies
+    /// add to the toolchain tarball size.
+    #[serde(default)]
+    pub dist_sycl_device_link: bool,
 }
 
 impl Default for DistConfig {
@@ -641,6 +647,7 @@ impl Default for DistConfig {
             toolchains: Default::default(),
             toolchain_cache_size: default_toolchain_cache_size(),
             rewrite_includes_only: false,
+            dist_sycl_device_link: false,
         }
     }
 }
@@ -2216,6 +2223,7 @@ key_prefix = "cosprefix"
                 toolchains: vec![],
                 toolchain_cache_size: 5368709120,
                 rewrite_includes_only: false,
+                dist_sycl_device_link: false,
             },
             server_startup_timeout_ms: Some(10000),
             basedirs: vec![],

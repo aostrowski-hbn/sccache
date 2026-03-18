@@ -19,7 +19,8 @@ use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
 use crate::compiler::gcc::ArgData::*;
 use crate::compiler::{
-    CCompileCommand, Cacheable, CompileCommand, CompilerArguments, Language, gcc, write_temp_file,
+    CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
+    SingleCompileCommand, gcc, write_temp_file,
 };
 use crate::mock_command::{CommandCreator, CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, run_input_output};
@@ -52,6 +53,116 @@ pub struct Icx {
     pub version: Option<String>,
 }
 
+impl Icx {
+    /// Parse arguments for a SYCL device-link command (-fsycl -fsycl-link).
+    ///
+    /// Device-link takes a compiled `.o` file containing embedded SPIR-V and
+    /// produces a device-linked `.o`.  The output is deterministic given the
+    /// same input `.o` + flags, so we can cache it.
+    ///
+    /// We bypass `gcc::parse_arguments` because device-link commands don't have
+    /// `-c` and their input is an object file, not a source file.
+    fn parse_device_link_arguments(
+        &self,
+        arguments: &[OsString],
+        cwd: &Path,
+    ) -> CompilerArguments<ParsedArguments> {
+        let mut input_arg: Option<PathBuf> = None;
+        let mut output_arg: Option<PathBuf> = None;
+        let mut common_args = Vec::new();
+        let mut skip_next = false;
+
+        for (i, arg) in arguments.iter().enumerate() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            let s = arg.to_string_lossy();
+
+            // Flags that consume the next argument
+            if s == "-o" {
+                if let Some(next) = arguments.get(i + 1) {
+                    output_arg = Some(PathBuf::from(next));
+                }
+                skip_next = true;
+                continue;
+            }
+
+            // -Xs takes a separate argument
+            if s == "-Xs" {
+                common_args.push(arg.clone());
+                if let Some(next) = arguments.get(i + 1) {
+                    common_args.push(next.clone());
+                }
+                skip_next = true;
+                continue;
+            }
+
+            // Skip -fsycl-link itself — it goes into compilation_flag
+            if s == "-fsycl-link" {
+                continue;
+            }
+
+            // Skip flags starting with -
+            if s.starts_with('-') {
+                common_args.push(arg.clone());
+                continue;
+            }
+
+            // Non-flag argument: should be the input .o file
+            if input_arg.is_some() {
+                // Multiple inputs — can't cache
+                return CompilerArguments::CannotCache(
+                    "multiple input files",
+                    Some(format!("{:?}", s)),
+                );
+            }
+            input_arg = Some(PathBuf::from(arg));
+        }
+
+        let input = match input_arg {
+            Some(i) => i,
+            None => return CompilerArguments::CannotCache("no input file", None),
+        };
+        let output = match output_arg {
+            Some(o) => o,
+            None => return CompilerArguments::CannotCache("no output file", None),
+        };
+
+        let mut outputs = std::collections::HashMap::new();
+        outputs.insert(
+            "obj",
+            ArtifactDescriptor {
+                path: output,
+                optional: false,
+            },
+        );
+
+        // Use CxxPreprocessed so that no preprocessing step is performed.
+        // The raw .o file content will be read and hashed directly.
+        CompilerArguments::Ok(ParsedArguments {
+            input,
+            double_dash_input: false,
+            language: Language::CxxPreprocessed,
+            compilation_flag: OsString::from("-fsycl-link"),
+            depfile: None,
+            outputs,
+            dependency_args: vec![],
+            preprocessor_args: vec![],
+            common_args,
+            arch_args: vec![],
+            unhashed_args: vec![],
+            extra_dist_files: vec![],
+            extra_hash_files: vec![],
+            msvc_show_includes: false,
+            profile_generate: false,
+            color_mode: ColorMode::Auto,
+            suppress_rewrite_includes_only: false,
+            too_hard_for_preprocessor_cache_mode: Some(OsString::from("-fsycl-link")),
+        })
+    }
+}
+
 #[async_trait]
 impl CCompilerImpl for Icx {
     fn kind(&self) -> CCompilerKind {
@@ -72,6 +183,16 @@ impl CCompilerImpl for Icx {
         cwd: &Path,
         _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
+        // Check for SYCL device-link pattern: -fsycl + -fsycl-link + .o input
+        // Device-link takes a compiled .o and produces a device-linked .o.
+        // This is cacheable: same input .o + same flags → same output.
+        let has_fsycl = arguments.iter().any(|a| a == "-fsycl") || self.is_dpcpp;
+        let has_fsycl_link = arguments.iter().any(|a| a == "-fsycl-link");
+
+        if has_fsycl && has_fsycl_link {
+            return self.parse_device_link_arguments(arguments, cwd);
+        }
+
         // When invoked as dpcpp, implicitly add -fsycl if not already present
         if self.is_dpcpp && !arguments.iter().any(|a| a == "-fsycl") {
             let mut args_with_sycl = vec![OsString::from("-fsycl")];
@@ -179,6 +300,41 @@ impl CCompilerImpl for Icx {
     where
         T: CommandCreatorSync,
     {
+        // For SYCL device-link commands, build the command from common_args
+        // directly.  We must NOT add `-x c++-cpp-output` because the input is
+        // an object file, not preprocessed source.
+        if parsed_args.compilation_flag == "-fsycl-link" {
+            let out_file = match parsed_args.outputs.get("obj") {
+                Some(obj) => &obj.path,
+                None => return Err(anyhow::anyhow!("Missing object file output")),
+            };
+
+            let mut arguments: Vec<OsString> = vec![];
+            // Add all the flags from common_args (includes -fsycl, -fsycl-targets, etc.)
+            arguments.extend_from_slice(&parsed_args.common_args);
+            // Add -fsycl-link (the compilation flag)
+            arguments.push(parsed_args.compilation_flag.clone());
+            // Add input file
+            arguments.push(parsed_args.input.clone().into());
+            // Add output
+            arguments.push("-o".into());
+            arguments.push(out_file.into());
+
+            let command = SingleCompileCommand {
+                executable: executable.to_owned(),
+                arguments,
+                env_vars: env_vars.to_owned(),
+                cwd: cwd.to_owned(),
+            };
+
+            // Device-link is not distributed for now (would need ocloc in toolchain)
+            return Ok((
+                CCompileCommand::new(command),
+                None,
+                Cacheable::Yes,
+            ));
+        }
+
         gcc::generate_compile_commands(
             path_transformer,
             executable,
@@ -226,6 +382,7 @@ fn normalize_icx_temp_paths(output: &[u8]) -> Vec<u8> {
 // NOTE: Entries MUST be sorted alphabetically by flag string.
 counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("--dependent-lib", OsString, Concatenated(b'='), PassThrough),
+    flag!("--offload-compress", PassThroughFlag),
     take_arg!("--serialize-diagnostics", OsString, Separated, PassThrough),
     take_arg!("--target", OsString, Separated, PassThrough),
     take_arg!("-MF", PathBuf, CanBeSeparated, DepArgumentPath),
@@ -272,10 +429,11 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("-fsycl-id-queries-fit-in-int", PassThroughFlag),
     flag!("-fsycl-instrument-device-code", PassThroughFlag),
     take_arg!("-fsycl-libspirv-path", PathBuf, Concatenated(b'='), ExtraHashFile),
-    // -fsycl-link is a link-time flag — not cacheable
-    flag!("-fsycl-link", TooHardFlag),
-    // -fsycl-max-parallel-link-jobs is a link-time parallelism control
-    take_arg!("-fsycl-max-parallel-link-jobs", OsString, Concatenated(b'='), TooHard),
+    // -fsycl-link performs device code linking — cacheable when -fsycl is also present.
+    // The device-link output is deterministic given the same .o input + flags.
+    flag!("-fsycl-link", PassThroughFlag),
+    // -fsycl-max-parallel-link-jobs controls internal parallelism in device link
+    take_arg!("-fsycl-max-parallel-link-jobs", OsString, Concatenated(b'='), PassThrough),
     flag!("-fsycl-optimize-non-user-code", PassThroughFlag),
     take_arg!("-fsycl-range-rounding", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-fsycl-targets", OsString, Concatenated(b'='), PassThrough),
@@ -514,33 +672,144 @@ mod test {
     }
 
     #[test]
-    fn test_fsycl_link_is_not_cacheable() {
-        // -fsycl-link is a link-time flag, should cause TooHard
-        assert_eq!(
-            CompilerArguments::CannotCache("-fsycl-link", None),
-            parse_arguments_icpx(vec![
-                "-c".to_string(),
-                "foo.cpp".to_string(),
-                "-o".to_string(),
-                "foo.o".to_string(),
-                "-fsycl".to_string(),
-                "-fsycl-link".to_string(),
-            ])
-        );
+    fn test_fsycl_link_is_cacheable() {
+        // -fsycl-link with -fsycl should be cacheable as a device-link operation
+        let a = parse_arguments_icpx(vec![
+            "-fsycl".to_string(),
+            "-fsycl-link".to_string(),
+            "input.o".to_string(),
+            "-o".to_string(),
+            "output.o".to_string(),
+        ]);
+        match a {
+            CompilerArguments::Ok(parsed) => {
+                assert_eq!(parsed.compilation_flag, "-fsycl-link");
+                assert_eq!(parsed.input, PathBuf::from("input.o"));
+                assert_eq!(
+                    parsed.outputs.get("obj").unwrap().path,
+                    PathBuf::from("output.o")
+                );
+                // -fsycl should be in common_args
+                assert!(
+                    parsed.common_args.iter().any(|a| a == "-fsycl"),
+                    "common_args should contain -fsycl, got: {:?}",
+                    parsed.common_args
+                );
+                // -fsycl-link should NOT be in common_args (it's the compilation_flag)
+                assert!(
+                    !parsed.common_args.iter().any(|a| a == "-fsycl-link"),
+                    "common_args should not contain -fsycl-link"
+                );
+            }
+            other => panic!("Expected Ok, got {:?}", other),
+        }
     }
 
     #[test]
-    fn test_fsycl_max_parallel_link_jobs_is_not_cacheable() {
-        assert_eq!(
-            CompilerArguments::CannotCache("-fsycl-max-parallel-link-jobs", None),
-            parse_arguments_icpx(vec![
-                "-c".to_string(),
-                "foo.cpp".to_string(),
-                "-o".to_string(),
-                "foo.o".to_string(),
-                "-fsycl".to_string(),
-                "-fsycl-max-parallel-link-jobs=4".to_string(),
-            ])
+    fn test_fsycl_link_without_fsycl_is_not_cacheable() {
+        // -fsycl-link without -fsycl should not be cacheable
+        // (gcc::parse_arguments handles this: no -c flag → NotCompilation)
+        let result = parse_arguments_icpx(vec![
+            "-fsycl-link".to_string(),
+            "input.o".to_string(),
+            "-o".to_string(),
+            "output.o".to_string(),
+        ]);
+        assert_eq!(result, CompilerArguments::NotCompilation);
+    }
+
+    #[test]
+    fn test_fsycl_link_with_targets_and_xs() {
+        // Device-link with -fsycl-targets and -Xs flags should be cacheable
+        // and all flags should be in common_args for cache key computation
+        let a = parse_arguments_icpx(vec![
+            "-fPIC".to_string(),
+            "-fsycl".to_string(),
+            "-fsycl-max-parallel-link-jobs=32".to_string(),
+            "--offload-compress".to_string(),
+            "-fsycl-targets=spir64_gen,spir64".to_string(),
+            "-fsycl-link".to_string(),
+            "input.o".to_string(),
+            "-Xs".to_string(),
+            "-device PVC".to_string(),
+            "-o".to_string(),
+            "output.o".to_string(),
+        ]);
+        match a {
+            CompilerArguments::Ok(parsed) => {
+                assert_eq!(parsed.compilation_flag, "-fsycl-link");
+                // All flags should be in common_args
+                assert!(parsed.common_args.iter().any(|a| a == "-fPIC"));
+                assert!(parsed.common_args.iter().any(|a| a == "-fsycl"));
+                assert!(parsed
+                    .common_args
+                    .iter()
+                    .any(|a| a.to_string_lossy().contains("spir64_gen")));
+                assert!(parsed
+                    .common_args
+                    .iter()
+                    .any(|a| a.to_string_lossy().contains("parallel-link")));
+                assert!(parsed.common_args.iter().any(|a| a == "--offload-compress"));
+                // -Xs and its value should both be present
+                assert!(parsed.common_args.iter().any(|a| a == "-Xs"));
+                assert!(parsed
+                    .common_args
+                    .iter()
+                    .any(|a| a.to_string_lossy().contains("-device PVC")));
+            }
+            other => panic!("Expected Ok, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_fsycl_link_different_targets_different_keys() {
+        // Different -fsycl-targets should produce different common_args
+        // (and therefore different cache keys)
+        let a1 = parse_arguments_icpx(vec![
+            "-fsycl".to_string(),
+            "-fsycl-targets=spir64".to_string(),
+            "-fsycl-link".to_string(),
+            "input.o".to_string(),
+            "-o".to_string(),
+            "output.o".to_string(),
+        ]);
+        let a2 = parse_arguments_icpx(vec![
+            "-fsycl".to_string(),
+            "-fsycl-targets=spir64_gen".to_string(),
+            "-fsycl-link".to_string(),
+            "input.o".to_string(),
+            "-o".to_string(),
+            "output.o".to_string(),
+        ]);
+        match (a1, a2) {
+            (CompilerArguments::Ok(p1), CompilerArguments::Ok(p2)) => {
+                assert_ne!(
+                    p1.common_args, p2.common_args,
+                    "Different targets should produce different args"
+                );
+            }
+            other => panic!("Expected both Ok, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_fsycl_max_parallel_link_jobs_with_compile() {
+        // -fsycl-max-parallel-link-jobs during regular compilation (with -c)
+        // should still be cacheable as a passthrough arg
+        let a = parses_icpx!(
+            "-c",
+            "foo.cpp",
+            "-o",
+            "foo.o",
+            "-fsycl",
+            "-fsycl-max-parallel-link-jobs=4"
+        );
+        assert!(
+            a.common_args
+                .iter()
+                .any(|a| a.to_string_lossy().contains("parallel-link")),
+            "common_args should contain -fsycl-max-parallel-link-jobs, got: {:?}",
+            a.common_args
         );
     }
 

@@ -1467,33 +1467,71 @@ impl pkg::ToolchainPackager for CToolchainPackager {
                 // SYCL internal tools used by the -fsycl pipeline
                 for prog in &[
                     "clang-offload-bundler",
+                    "clang-offload-deps",
+                    "clang-offload-extract",
                     "clang-offload-packager",
                     "clang-offload-wrapper",
                     "clang-linker-wrapper",
+                    "llvm-foreach",
                     "llvm-link",
                     "llvm-objcopy",
                     "llvm-spirv",
                     "sycl-post-link",
+                    "append-file",
+                    "file-table-tform",
+                    "spirv-to-ir-wrapper",
                 ] {
                     add_named_prog(&mut package_builder, prog)?;
+                }
+
+                // SYCL builds commonly use -fsycl-host-compiler=/usr/bin/c++
+                // to delegate host compilation to the system C++ compiler.
+                // Package the system compiler and its internal tools so they
+                // are available inside the bwrap overlay.
+                if let Ok(cxx_path) = which::which("c++") {
+                    info!("Packaging system C++ compiler: {}", cxx_path.display());
+                    package_builder.add_executable_and_deps(cxx_path.clone())?;
+                    // g++ needs cc1plus at runtime
+                    let cc1plus_output = process::Command::new(&cxx_path)
+                        .arg("-print-prog-name=cc1plus")
+                        .output();
+                    if let Ok(output) = cc1plus_output {
+                        if output.status.success() {
+                            let path_str = String::from_utf8_lossy(&output.stdout)
+                                .trim()
+                                .to_string();
+                            let cc1plus_path = PathBuf::from(&path_str);
+                            if cc1plus_path.is_absolute() && cc1plus_path.exists() {
+                                info!("Packaging cc1plus: {}", cc1plus_path.display());
+                                package_builder.add_executable_and_deps(cc1plus_path)?;
+                            }
+                        }
+                    }
                 }
 
                 // Add ICX installation-relative directories:
                 // SYCL headers, device bitcode libs, and .cfg files
                 if let Some(install_root) = self.executable.parent().and_then(|p| p.parent()) {
-                    let sycl_include = install_root.join("include").join("sycl");
-                    if sycl_include.is_dir() {
-                        package_builder.add_dir_contents(&sycl_include)?;
+                    // Include directory (SYCL headers, STL wrappers, etc.)
+                    let include_dir = install_root.join("include");
+                    if include_dir.is_dir() {
+                        package_builder.add_dir_contents(&include_dir)?;
                     }
 
-                    // Device bitcode libraries (libsycl-*.bc)
+                    // Intel compiler-specific headers (opt/compiler/include)
+                    let opt_include = install_root.join("opt").join("compiler").join("include");
+                    if opt_include.is_dir() {
+                        package_builder.add_dir_contents(&opt_include)?;
+                    }
+
+                    // Device libraries: all libsycl-* files (.bc, .spv, .o, .a)
                     let lib_dir = install_root.join("lib");
                     if lib_dir.is_dir() {
                         for entry in std::fs::read_dir(&lib_dir)? {
                             let entry = entry?;
                             let name = entry.file_name();
                             if let Some(name_str) = name.to_str() {
-                                if name_str.starts_with("libsycl-") && name_str.ends_with(".bc") {
+                                if name_str.starts_with("libsycl-") {
                                     package_builder.add_file(entry.path())?;
                                 }
                             }

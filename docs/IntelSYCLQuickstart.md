@@ -345,14 +345,23 @@ recognize ICX/ICPX/DPCPP as supported compilers.
 - Check for differences in `.cfg` files — these are included in the cache key hash
 - Use `SCCACHE_LOG=debug sccache icpx ...` to see detailed hashing information
 
-### `-fsycl-link` is not cached
+### `-fsycl-link` caching
 
-This is expected. `-fsycl-link` is a device-only link step, not a compilation.
-sccache only caches compilation (`-c`).
+`-fsycl-link` device-link operations are automatically cached when both `-fsycl`
+and `-fsycl-link` are present. The input `.o` file contents and all flags
+(including `-fsycl-targets`, `-Xs`, `-fsycl-max-parallel-link-jobs`) contribute
+to the cache key.
 
-Note: compile+link in one step (`icpx -fsycl -o exe file.cpp` without `-c`) *is*
-cached — sccache automatically splits it into a cached compile step and an uncached
-link step.
+This works locally with no extra configuration. For distributed compilation,
+device-link operations are currently **not** distributed because the build
+servers would need `ocloc` and IGC tools. To enable distributed device-link,
+set `dist_sycl_device_link = true` in the `[dist]` section of your config:
+
+```toml
+[dist]
+scheduler_url = "http://scheduler:10600"
+dist_sycl_device_link = true  # Package ocloc for distributed device-link
+```
 
 ### Large cache usage
 
